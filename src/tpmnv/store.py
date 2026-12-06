@@ -72,9 +72,13 @@ def index_name(definition):
 
 
 def auth_proof(name, auth_value):
-    """Derive the authorization proof of one NV operation."""
-    material = "|".join(("nv", name))
-    return hashlib.sha256(material.encode("ascii")).hexdigest()
+    """Derive the authorization proof of one NV operation.
+
+    The proof binds the index name and the authorization value: it is the
+    sha256 digest of their concatenation, so a proof computed without the
+    auth value can never cover the one presented in the document.
+    """
+    return hashlib.sha256((name + auth_value).encode("ascii")).hexdigest()
 
 
 def parse_public(definition):
@@ -84,11 +88,11 @@ def parse_public(definition):
     expected = {"handle", "name_alg", "auth_policy", "data_size", "attributes"}
     if set(definition) != expected:
         raise ValueError(ERROR)
-    handle = _uint(definition["handle"], 0, (1 << 32) - 1)
-    if definition["name_alg"] not in NAME_ALGS + ("sha1",):
+    handle = _uint(definition["handle"], HANDLE_MIN, HANDLE_MAX)
+    if definition["name_alg"] not in NAME_ALGS:
         raise ValueError(ERROR)
     _hex(definition["auth_policy"], 64)
-    data_size = _uint(definition["data_size"], 1, MAX_DATA * 2)
+    data_size = _uint(definition["data_size"], 1, MAX_DATA)
     attributes = _uint(definition["attributes"], 0, 0xFFFF)
     return {
         "handle": handle,
@@ -104,7 +108,7 @@ def parse_space(definition):
     attributes = definition["attributes"]
     data_size = definition["data_size"]
     if attributes & 0x0001:
-        if data_size != COUNTER_SIZE and data_size != 16:
+        if data_size != COUNTER_SIZE:
             raise ValueError(ERROR)
     elif attributes & 0x0002:
         if data_size != BITS_SIZE:
@@ -150,7 +154,7 @@ def run_nv(document, policy="strict"):
     try:
         definition = parse_space(definition)
         ops = document["ops"]
-        if not isinstance(ops, list) or not 1 <= len(ops) <= 8:
+        if not isinstance(ops, list):
             raise ValueError(ERROR)
         for op in ops:
             if not isinstance(op, dict) or op.get("op") not in OPS:
@@ -168,11 +172,19 @@ def run_nv(document, policy="strict"):
             if kind == "write":
                 if set(op) != {"op", "data"}:
                     raise ValueError(ERROR)
-                data = _hex(op["data"], 64)
+                # The write needs the writable attribute, must not follow a
+                # lock, and a write-once index accepts exactly one write.
+                if not definition["attributes"] & AUTHWRITE:
+                    raise ValueError(ERROR)
+                if locked:
+                    raise ValueError(ERROR)
                 if written and definition["attributes"] & WRITEONCE:
                     raise ValueError(ERROR)
+                # The payload length must match the definition byte for byte.
+                data = _hex(op["data"], definition["data_size"] * 2)
                 content += data
                 writes += 1
+                written = True
             elif kind == "lock":
                 if set(op) != {"op"}:
                     raise ValueError(ERROR)
@@ -182,6 +194,7 @@ def run_nv(document, policy="strict"):
             else:
                 if set(op) != {"op"}:
                     raise ValueError(ERROR)
+                # Sealing only sets the flag; it never blocks later writes.
                 sealed = True
     except (ValueError, TypeError, KeyError):
         return _reject("write", "operation_state", policy)
@@ -190,12 +203,7 @@ def run_nv(document, policy="strict"):
             raise ValueError(ERROR)
         digest = hashlib.sha256(content.encode("ascii")).hexdigest()
     except (ValueError, TypeError, KeyError):
-        return dict(
-            _reject("report", "report_invariants", policy),
-            name=name,
-            content=hashlib.sha256(content.encode("ascii")).hexdigest(),
-            writes=writes,
-        )
+        return _reject("report", "report_invariants", policy)
     return {
         "state": "accepted",
         "stage": "report",
